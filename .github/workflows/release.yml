@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write   # needed to create GitHub releases
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse version
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      # ── Build ────────────────────────────────────────────────────────────
+      - name: Build Release
+        run: |
+          xcodebuild \
+            -project MacHangul.xcodeproj \
+            -scheme MacHangul \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      # ── Package ──────────────────────────────────────────────────────────
+      - name: Create ZIP
+        run: |
+          APP=$(find build -name "MacHangul.app" -maxdepth 6 | head -1)
+          echo "APP_PATH=$APP" >> $GITHUB_ENV
+          ditto -c -k --sequesterRsrc --keepParent "$APP" MacHangul.zip
+
+      - name: Compute SHA256
+        run: echo "SHA256=$(shasum -a 256 MacHangul.zip | awk '{print $1}')" >> $GITHUB_ENV
+
+      # ── GitHub Release ───────────────────────────────────────────────────
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MacHangul ${{ env.VERSION }}
+          files: MacHangul.zip
+          generate_release_notes: true
+
+      # ── Update Homebrew Tap ──────────────────────────────────────────────
+      - name: Update Homebrew tap (huswim/homebrew-tools)
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ env.VERSION }}
+          SHA256: ${{ env.SHA256 }}
+          REPO: ${{ github.repository }}
+        run: |
+          git clone \
+            "https://x-access-token:${GH_TOKEN}@github.com/huswim/homebrew-tools.git" \
+            homebrew-tools
+
+          mkdir -p homebrew-tools/Casks
+
+          cat > homebrew-tools/Casks/machungul.rb << CASK
+          cask "machungul" do
+            version "${VERSION}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/${REPO}/releases/download/v#{version}/MacHangul.zip"
+            name "MacHangul"
+            desc "Korean keyboard fixes: ₩→backtick, instant 한/영 via Caps Lock, Right ⌘→Caps Lock"
+            homepage "https://github.com/${REPO}"
+
+            app "MacHangul.app"
+
+            zap trash: "~/Library/Preferences/com.machungul.MacHangul.plist"
+          end
+          CASK
+
+          cd homebrew-tools
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git add Casks/machungul.rb
+          git diff --cached --quiet || git commit -m "MacHangul ${VERSION}"
+          git push
