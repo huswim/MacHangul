@@ -12,6 +12,12 @@ class KeyboardEventTap {
     // Grave/backtick key — Korean layout maps this to ₩.
     private let graveKeyCode: CGKeyCode = 50
 
+    // Marks synthetic grave events we inject so the tap doesn't re-intercept them.
+    private static let syntheticMarker: Int64 = 0x4D484255 // 'MHBU'
+
+    // Set when we switched to English to commit composition; cleared on synthetic keyUp.
+    private var pendingRestoreToKorean = false
+
     private init() {}
 
     func start() {
@@ -44,25 +50,54 @@ class KeyboardEventTap {
     }
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard type == .keyDown else { return Unmanaged.passRetained(event) }
-
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
         let s = Settings.shared
 
         // Feature 2: F18 (remapped from CapsLock) → switch IME immediately, no delay.
-        if keyCode == f18KeyCode && s.removeCapsDelay {
+        if type == .keyDown && keyCode == f18KeyCode && s.removeCapsDelay {
+            pendingRestoreToKorean = false
             InputSourceManager.shared.switchInputSource()
             return nil
         }
 
         // Feature 1: ₩ key while Korean IME is active → force output to backtick.
-        if keyCode == graveKeyCode && s.wonToBacktick && InputSourceManager.shared.isKoreanActive() {
-            var backtick: UniChar = 0x60
-            event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &backtick)
-            return Unmanaged.passRetained(event)
+        if keyCode == graveKeyCode && s.wonToBacktick {
+            let marker = event.getIntegerValueField(.eventSourceUserData)
+
+            if marker == Self.syntheticMarker {
+                // This is our injected event. On keyUp, restore the input source to Korean.
+                if type == .keyUp && pendingRestoreToKorean {
+                    pendingRestoreToKorean = false
+                    if !InputSourceManager.shared.isKoreanActive() {
+                        InputSourceManager.shared.switchInputSource()
+                    }
+                }
+                return Unmanaged.passRetained(event)
+            }
+
+            if type == .keyDown && InputSourceManager.shared.isKoreanActive() {
+                // Switch to English first. This commits any in-progress Korean composition
+                // before we inject the backtick, because keyboardSetUnicodeString is ignored
+                // by the Korean IME when a character is mid-composition.
+                pendingRestoreToKorean = true
+                InputSourceManager.shared.switchInputSource()
+                // Post a synthetic grave event. Now in English mode, the system outputs `
+                // instead of ₩. The keyUp handler above restores Korean when it arrives.
+                DispatchQueue.main.async { Self.postSyntheticGrave() }
+                return nil
+            }
         }
 
         return Unmanaged.passRetained(event)
+    }
+
+    private static func postSyntheticGrave() {
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        for isDown in [true, false] {
+            guard let ev = CGEvent(keyboardEventSource: src, virtualKey: 50, keyDown: isDown) else { continue }
+            ev.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
+            ev.post(tap: .cgSessionEventTap)
+        }
     }
 }
 
